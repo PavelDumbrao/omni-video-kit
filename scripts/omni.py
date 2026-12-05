@@ -18,14 +18,14 @@
 Ключ: переменная YICIYUANG_API_KEY или строка YICIYUANG_API_KEY=... в файле .env
 (текущая папка, корень набора или ~/.yiciyuang.env). Ключ не печатается.
 
-Локальные файлы провайдер не принимает: нужна публичная ссылка. Скрипт сам выкладывает файл
-во временное хранилище (--host uguu: uguu.se, удаляется через 3 часа; запасной --host litterbox: 1 час)
-или берёт готовую ссылку https://... вместо пути. Не выкладывайте чужие лица и приватное видео.
+Файлы с диска скрипт кладёт прямо в запрос (data URI): никаких сторонних хранилищ, файл видит только
+провайдер. Предел — 10 МБ на файл (кусок после prep весит 2–6 МБ). Вместо пути можно дать готовую
+публичную ссылку https://...mp4/.jpg. Не загружайте чужие лица и приватное видео без согласия.
 
 Заявка отправляется один раз: состояние пишется в OUT/NAME.ledger.json. Повторный запуск с тем же
 именем не платит второй раз, а дозабирает результат.
 """
-import argparse, base64, json, mimetypes, os, shutil, subprocess, sys, time, urllib.error, urllib.request, uuid
+import argparse, base64, json, mimetypes, os, shutil, subprocess, sys, time, urllib.error, urllib.request
 
 API = "https://api.yiciyuang.com"
 PRICES = {"omni-fast-no-water": 0.75, "omni-fast": 0.69, "omni-extend-20s": 0.75, "omni-fast-v2v": 0.82}
@@ -68,47 +68,29 @@ def http(method, url, key, body=None, timeout=120):
             return e.code, {"raw": raw[:500]}
 
 
-def multipart(url, fields, file_field, path, timeout=600):
-    b = uuid.uuid4().hex
-    parts = []
-    for k, v in fields.items():
-        parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
-    ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
-    parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{os.path.basename(path)}"\r\n'
-                 f'Content-Type: {ctype}\r\n\r\n'.encode())
-    body = b"".join(parts) + open(path, "rb").read() + f"\r\n--{b}--\r\n".encode()
-    req = urllib.request.Request(url, data=body, method="POST", headers={
-        "Content-Type": f"multipart/form-data; boundary={b}", "User-Agent": UA})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read().decode(errors="replace").strip()
-    except urllib.error.HTTPError as e:
-        sys.exit(f"хранилище {url.split('/')[2]} отказало: HTTP {e.code} {e.read().decode(errors='replace')[:150]}. "
-                 "Попробуйте другой --host или дайте свою публичную ссылку https://...mp4")
+INLINE_LIMIT = 10 * 1024 * 1024
 
 
-def publish(path, host):
-    """Локальный файл -> временная публичная ссылка. Готовую ссылку возвращает как есть."""
+def publish(path):
+    """Локальный файл -> data URI прямо в запросе. Готовую ссылку https://... возвращает как есть."""
     if path.startswith(("http://", "https://")):
         return path
-    if os.path.getsize(path) > 100 * 1024 * 1024:
-        sys.exit(f"{path}: больше 100 МБ, сначала сделайте prep")
-    if host == "uguu":
-        j = json.loads(multipart("https://uguu.se/upload", {}, "files[]", path))
-        if not j.get("success"):
-            sys.exit(f"uguu.se не принял файл: {json.dumps(j, ensure_ascii=False)[:200]}")
-        url = j["files"][0]["url"]
-    elif host == "litterbox":
-        url = multipart("https://litterbox.catbox.moe/resources/internals/api.php",
-                        {"reqtype": "fileupload", "time": "1h"}, "fileToUpload", path)
-    else:
-        sys.exit(f"неизвестный --host {host}")
-    if not url.startswith("https://"):
-        sys.exit(f"хранилище ответило не ссылкой: {url[:200]}")
-    return url
+    size = os.path.getsize(path)
+    if size > INLINE_LIMIT:
+        sys.exit(f"{path}: {size // 1024 // 1024} МБ, а в запрос влезает до 10 МБ. "
+                 "Сожмите (для видео — omni.py prep) или дайте свою прямую ссылку https://...")
+    ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    return f"data:{ctype};base64," + base64.b64encode(open(path, "rb").read()).decode()
+
+
+def short(u):
+    """Для журнала: data URI не печатать целиком."""
+    return u if not u.startswith("data:") else f"{u[5:u.index(';')]}, {len(u) * 3 // 4 // 1024} КБ в запросе"
 
 
 def check_url(url):
+    if url.startswith("data:"):
+        return url[5:url.index(";")]
     req = urllib.request.Request(url, headers={"Range": "bytes=0-1023", "User-Agent": UA})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
@@ -121,6 +103,17 @@ def check_url(url):
     if "text/html" in ctype:
         sys.exit(f"ссылка {url} отдаёт страницу, а не файл ({ctype}); нужна прямая ссылка на mp4/jpg")
     return ctype
+
+
+def slim(body):
+    """Копия тела запроса для ledger-файла: без мегабайт base64."""
+    out = dict(body)
+    for k in ("video_url", "image_url"):
+        if isinstance(out.get(k), str):
+            out[k] = short(out[k])
+    if out.get("images"):
+        out["images"] = [short(u) for u in out["images"]]
+    return out
 
 
 def cmd_check(_):
@@ -216,26 +209,26 @@ def cmd_run(a):
         if a.model in BASE_MODELS:
             body.update({"duration": a.duration, "size": a.size})
         if a.video:
-            body["video_url"] = publish(a.video, a.host)
-            log(f"видео: {body['video_url']} ({check_url(body['video_url'])})")
+            body["video_url"] = publish(a.video)
+            log(f"видео: {short(body['video_url'])} ({check_url(body['video_url'])})")
         if a.image:
-            img = publish(a.image, a.host)
+            img = publish(a.image)
             check_url(img)
             body["images"] = [img]
             if a.last_image:  # два кадра: первый и последний
-                last = publish(a.last_image, a.host)
+                last = publish(a.last_image)
                 check_url(last)
                 body["images"].append(last)
             if a.video:
                 body["image_url"] = img
-        json.dump({"state": "SUBMITTING", "body": body, "at": time.time()}, open(ledger_path, "w"), ensure_ascii=False, indent=1)
+        json.dump({"state": "SUBMITTING", "body": slim(body), "at": time.time()}, open(ledger_path, "w"), ensure_ascii=False, indent=1)
         log(f"отправляю {a.name}: {a.model}, ~¥{price}")
         code, j = http("POST", f"{API}/v1/videos", key, body)
         task = j.get("id") or j.get("task_id")
         if code >= 300 or not task:
             json.dump({"state": "REJECTED", "http": code, "answer": j}, open(ledger_path, "w"), ensure_ascii=False, indent=1)
             sys.exit(f"Отказ HTTP {code}: {json.dumps(j, ensure_ascii=False)[:400]}")
-        ledger = {"state": "SUBMITTED", "task": task, "body": body, "submitted_at": time.time()}
+        ledger = {"state": "SUBMITTED", "task": task, "body": slim(body), "submitted_at": time.time()}
         json.dump(ledger, open(ledger_path, "w"), ensure_ascii=False, indent=1)
         log(f"задача {task}")
     t0, last = time.time(), None
@@ -287,7 +280,6 @@ def main():
     r.add_argument("--video"); r.add_argument("--image")
     r.add_argument("--last-image", help="второй кадр: клип закончится на нём (только с --image, модели omni-fast*)")
     r.add_argument("--duration", type=int, default=10); r.add_argument("--size", default="1280x720")
-    r.add_argument("--host", default="uguu", choices=["uguu", "litterbox"])
     r.add_argument("--out-dir", default="out"); r.add_argument("--limit", type=int, default=1500)
     r.add_argument("--dry-run", action="store_true")
     r.set_defaults(fn=cmd_run)
